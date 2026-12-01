@@ -44,13 +44,29 @@ func sharpness(_ a: [UInt8], _ w: Int, _ h: Int) -> Double {
     return n > 0 ? s2 / n - (s / n) * (s / n) : 0
 }
 
-func grayScaled(_ cg: CGImage, long: Int) -> (CGImage, [UInt8], Int, Int)? {
+// 濃さ(0〜100)。紙の地色を白へ寄せ、中間のグレーを黒へ寄せる。0 なら変化なし
+func toneLUT(_ strength: Int) -> [UInt8] {
+    let st = Double(max(0, min(100, strength)))
+    let w = 255 - 0.5 * st
+    let g = 1 + st / 50
+    return (0..<256).map { v in
+        let x = min(1.0, Double(v) / w)
+        return UInt8(max(0, min(255, (255 * pow(x, g)).rounded())))
+    }
+}
+
+func grayScaled(_ cg: CGImage, long: Int, tone: Int = 0) -> (CGImage, [UInt8], Int, Int)? {
     let k = min(1.0, Double(long) / Double(max(cg.width, cg.height)))
     let w = max(1, Int(Double(cg.width) * k)), h = max(1, Int(Double(cg.height) * k))
     guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                               space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
     ctx.interpolationQuality = .high
     ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    if tone > 0, let d = ctx.data {
+        let lut = toneLUT(tone)
+        let bp = d.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<(w * h) { bp[i] = lut[Int(bp[i])] }
+    }
     guard let out = ctx.makeImage(), let p = ctx.data else { return nil }
     let buf = UnsafeBufferPointer(start: p.assumingMemoryBound(to: UInt8.self), count: w * h)
     return (out, Array(buf), w, h)
@@ -113,7 +129,7 @@ final class Store: ObservableObject {
     var lastAdded = 0
     var recent: [Double] = []
 
-    func ingest(_ scan: VNDocumentCameraScan, spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int) {
+    func ingest(_ scan: VNDocumentCameraScan, spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int) {
         busy = true; status = "処理中…"; pdf = nil
         let base = median(recent)
         var next = (pageFiles().last.flatMap { Int($0.deletingPathExtension().lastPathComponent) } ?? 0) + 1
@@ -132,7 +148,7 @@ final class Store: ObservableObject {
                         }
                     }
                     for p in parts {
-                        guard let t = grayScaled(p, long: long) else { continue }
+                        guard let t = grayScaled(p, long: long, tone: tone) else { continue }
                         let s = sharpness(t.1, t.2, t.3)
                         if base > 0 && s < base * 0.5 { low = true }
                         scores.append(s)
@@ -148,6 +164,31 @@ final class Store: ObservableObject {
                 self.count = pageFiles().count
                 self.busy = false
                 self.status = low ? "ブレている可能性があります。「直前を削除」で撮り直してください" : "\(added) ページ追加"
+            }
+        }
+    }
+
+    // 保存済みページの濃さを調整する(元画像は初回のみ退避するので、編集画面の「元に戻す」で戻せる)
+    func tonePages(_ urls: [URL], strength: Int, done: @escaping () -> Void) {
+        busy = true; status = "濃さを調整中…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            let q0 = UserDefaults.standard.integer(forKey: "q")
+            try? fm.createDirectory(at: origURL, withIntermediateDirectories: true)
+            for u in urls {
+                autoreleasepool {
+                    guard let im = UIImage(contentsOfFile: u.path), let cg = im.cgImage,
+                          let t = grayScaled(cg, long: 100000, tone: strength),
+                          let d = UIImage(cgImage: t.0).jpegData(compressionQuality: CGFloat(q0 == 0 ? 70 : q0) / 100) else { return }
+                    let b = origURL.appendingPathComponent(u.lastPathComponent)
+                    if !fm.fileExists(atPath: b.path) { try? fm.copyItem(at: u, to: b) }
+                    try? d.write(to: u)
+                }
+            }
+            DispatchQueue.main.async {
+                self.busy = false; self.pdf = nil; self.ver += 1
+                self.status = "\(urls.count) ページの濃さを調整しました"
+                done()
             }
         }
     }
@@ -506,6 +547,41 @@ struct Pager: View {
     }
 }
 
+struct ToneSheet: View {
+    let urls: [URL]
+    let s: Store
+    @Environment(\.dismiss) var dismiss
+    @State var v = 30.0
+    @State var base: UIImage?
+    @State var shown: UIImage?
+
+    func refresh() {
+        guard let b = base?.cgImage, let t = grayScaled(b, long: 900, tone: Int(v)) else { return }
+        shown = UIImage(cgImage: t.0)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Button("キャンセル") { dismiss() }
+                Spacer()
+                Text("\(urls.count) ページに適用")
+                Spacer()
+                Button("適用") { s.tonePages(urls, strength: Int(v)) { dismiss() } }.bold()
+            }
+            if let im = shown { Image(uiImage: im).resizable().scaledToFit() }
+            Text("濃さ \(Int(v))(最初の選択ページで確認)").font(.footnote)
+            Slider(value: $v, in: 0...100, step: 10)
+        }
+        .padding()
+        .onAppear {
+            base = urls.first.flatMap { thumb($0, max: 900) }
+            refresh()
+        }
+        .onChange(of: v) { _ in refresh() }
+    }
+}
+
 struct PreviewView: View {
     @ObservedObject var s: Store
     @Environment(\.dismiss) var dismiss
@@ -517,6 +593,7 @@ struct PreviewView: View {
     @State var rangeMode = false
     @State var lastTap: Int?
     @State var confirmDel = false
+    @State var showTone = false
 
     func tap(_ i: Int, _ f: URL) {
         if moving { moveSel(before: f); return }
@@ -616,6 +693,7 @@ struct PreviewView: View {
                         Button("全選択") { sel = Set(files) }
                         Button(rangeMode ? "範囲:オン" : "範囲") { rangeMode.toggle() }
                         Spacer()
+                        Button("濃さ") { showTone = true }.disabled(sel.isEmpty)
                         Button("移動") { moving = true }.disabled(sel.isEmpty)
                         Button("削除(\(sel.count))", role: .destructive) { confirmDel = true }.disabled(sel.isEmpty)
                     }
@@ -625,6 +703,7 @@ struct PreviewView: View {
                 Button("削除", role: .destructive) { deleteSel() }
             }
         }
+        .sheet(isPresented: $showTone) { ToneSheet(urls: files.filter { sel.contains($0) }, s: s) }
         .fullScreenCover(item: $open) { o in Pager(files: $files, start: o.id, s: s) }
     }
 }
@@ -636,6 +715,7 @@ struct ContentView: View {
     @AppStorage("long") var long = 2000
     @AppStorage("q") var q = 70
     @AppStorage("cut") var cut = 50.0
+    @AppStorage("tone") var tone = 0
     @State var showScanner = false
     @State var confirmClear = false
     @State var showPreview = false
@@ -656,6 +736,10 @@ struct ContentView: View {
                 Picker("長辺 px", selection: $long) { ForEach([1600, 2000, 2400], id: \.self) { Text("\($0)").tag($0) } }
                 Picker("JPEG 品質", selection: $q) { ForEach([60, 70, 80], id: \.self) { Text("\($0)").tag($0) } }
                 VStack(alignment: .leading) {
+                    Text("濃さ \(tone)(0=そのまま)")
+                    Slider(value: Binding(get: { Double(tone) }, set: { tone = Int($0) }), in: 0...100, step: 10)
+                }
+                VStack(alignment: .leading) {
                     Text("分割位置 \(Int(cut))%")
                     Slider(value: $cut, in: 40...60, step: 1)
                 }
@@ -672,7 +756,7 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showScanner) {
             Scanner { scan in
                 showScanner = false
-                if let scan = scan { s.ingest(scan, spread: spread, rtl: rtl, cut: cut, long: long, q: q) }
+                if let scan = scan { s.ingest(scan, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone) }
             }.ignoresSafeArea()
         }
         .sheet(isPresented: $showPreview) { PreviewView(s: s) }
