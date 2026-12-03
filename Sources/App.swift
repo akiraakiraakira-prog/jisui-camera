@@ -1,4 +1,5 @@
 import SwiftUI
+import VisionKit
 import AVFoundation
 import Vision
 import ImageIO
@@ -210,6 +211,11 @@ final class Store: ObservableObject {
     var lastAdded = 0
     var recent: [Double] = []
 
+    // 純正スキャナからの取り込み(元のまま)
+    func ingest(_ scan: VNDocumentCameraScan, spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int, thick: Int, local: Bool) {
+        ingest(images: (0..<scan.pageCount).map { scan.imageOfPage(at: $0) }, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick, local: local)
+    }
+
     func ingest(images: [UIImage], spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int, thick: Int, local: Bool) {
         busy = true; status = "処理中…"; pdf = nil
         let base = median(recent)
@@ -316,6 +322,26 @@ final class Store: ObservableObject {
                 self.status = ok ? "\(files.count) ページ / " + String(format: "%.1f", mb) + " MB" : "PDFの作成に失敗しました"
             }
         }
+    }
+}
+
+// 純正スキャナ(元のまま)。検出・自動シャッター・台形補正・補正・撮り直しは
+// すべてアップル純正のこの部品がやる。画角だけが自前カメラより狭い
+struct Scanner: UIViewControllerRepresentable {
+    let done: (VNDocumentCameraScan?) -> Void
+    func makeCoordinator() -> Coord { Coord(done) }
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+        let v = VNDocumentCameraViewController()
+        v.delegate = context.coordinator
+        return v
+    }
+    func updateUIViewController(_ vc: VNDocumentCameraViewController, context: Context) {}
+    final class Coord: NSObject, VNDocumentCameraViewControllerDelegate {
+        let done: (VNDocumentCameraScan?) -> Void
+        init(_ d: @escaping (VNDocumentCameraScan?) -> Void) { done = d }
+        func documentCameraViewController(_ c: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) { done(scan) }
+        func documentCameraViewControllerDidCancel(_ c: VNDocumentCameraViewController) { done(nil) }
+        func documentCameraViewController(_ c: VNDocumentCameraViewController, didFailWithError error: Error) { done(nil) }
     }
 }
 
@@ -678,7 +704,7 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ v: PreviewUIView, context: Context) { v.setQuad(model.quad) }
 }
 
-struct Scanner: View {
+struct WideScanner: View {
     let done: ([UIImage]?) -> Void
     @StateObject var cam = CameraModel()
     @State var review: Int?
@@ -1244,6 +1270,7 @@ struct ContentView: View {
     @AppStorage("thick") var thick = 0
     @AppStorage("local") var local = true
     @State var showScanner = false
+    @State var showWideScanner = false
     @State var confirmClear = false
     @State var showPreview = false
     @State var name = ""
@@ -1253,6 +1280,9 @@ struct ContentView: View {
             Section {
                 Button { showScanner = true } label: {
                     Text("撮影").font(.title.bold()).frame(maxWidth: .infinity).padding(.vertical, 18)
+                }.disabled(s.busy)
+                Button { showWideScanner = true } label: {
+                    Text("広角で撮影").frame(maxWidth: .infinity).padding(.vertical, 8)
                 }.disabled(s.busy)
                 Text("\(s.count) ページ")
                 if !s.status.isEmpty { Text(s.status) }
@@ -1286,8 +1316,14 @@ struct ContentView: View {
             }
         }
         .fullScreenCover(isPresented: $showScanner) {
-            Scanner { images in
+            Scanner { scan in
                 showScanner = false
+                if let scan = scan { s.ingest(scan, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick, local: local) }
+            }.ignoresSafeArea()
+        }
+        .fullScreenCover(isPresented: $showWideScanner) {
+            WideScanner { images in
+                showWideScanner = false
                 if let images = images { s.ingest(images: images, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick, local: local) }
             }.ignoresSafeArea()
         }
