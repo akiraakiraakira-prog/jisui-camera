@@ -55,13 +55,29 @@ func toneLUT(_ strength: Int) -> [UInt8] {
     }
 }
 
-func grayScaled(_ cg: CGImage, long: Int, tone: Int = 0) -> (CGImage, [UInt8], Int, Int)? {
+// 細い線を太くする(上下左右の最小値と混ぜる)。amt は 0〜100
+func thicken(_ b: UnsafeMutablePointer<UInt8>, _ w: Int, _ h: Int, _ amt: Int) {
+    if w < 3 || h < 3 { return }
+    let src = Array(UnsafeBufferPointer(start: b, count: w * h))
+    for y in 1..<(h - 1) {
+        for x in 1..<(w - 1) {
+            let i = y * w + x
+            let m = min(src[i], src[i - 1], src[i + 1], src[i - w], src[i + w])
+            b[i] = UInt8((Int(src[i]) * (100 - amt) + Int(m) * amt) / 100)
+        }
+    }
+}
+
+func grayScaled(_ cg: CGImage, long: Int, tone: Int = 0, thick: Int = 0) -> (CGImage, [UInt8], Int, Int)? {
     let k = min(1.0, Double(long) / Double(max(cg.width, cg.height)))
     let w = max(1, Int(Double(cg.width) * k)), h = max(1, Int(Double(cg.height) * k))
     guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                               space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
     ctx.interpolationQuality = .high
     ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    if thick > 0, let d = ctx.data {
+        thicken(d.assumingMemoryBound(to: UInt8.self), w, h, min(100, thick))
+    }
     if tone > 0, let d = ctx.data {
         let lut = toneLUT(tone)
         let bp = d.assumingMemoryBound(to: UInt8.self)
@@ -129,7 +145,7 @@ final class Store: ObservableObject {
     var lastAdded = 0
     var recent: [Double] = []
 
-    func ingest(_ scan: VNDocumentCameraScan, spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int) {
+    func ingest(_ scan: VNDocumentCameraScan, spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int, thick: Int) {
         busy = true; status = "処理中…"; pdf = nil
         let base = median(recent)
         var next = (pageFiles().last.flatMap { Int($0.deletingPathExtension().lastPathComponent) } ?? 0) + 1
@@ -148,7 +164,7 @@ final class Store: ObservableObject {
                         }
                     }
                     for p in parts {
-                        guard let t = grayScaled(p, long: long, tone: tone) else { continue }
+                        guard let t = grayScaled(p, long: long, tone: tone, thick: thick) else { continue }
                         let s = sharpness(t.1, t.2, t.3)
                         if base > 0 && s < base * 0.5 { low = true }
                         scores.append(s)
@@ -169,7 +185,7 @@ final class Store: ObservableObject {
     }
 
     // 保存済みページの濃さを調整する(元画像は初回のみ退避するので、編集画面の「元に戻す」で戻せる)
-    func tonePages(_ urls: [URL], strength: Int, done: @escaping () -> Void) {
+    func tonePages(_ urls: [URL], strength: Int, thick: Int, done: @escaping () -> Void) {
         busy = true; status = "濃さを調整中…"
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
@@ -178,7 +194,7 @@ final class Store: ObservableObject {
             for u in urls {
                 autoreleasepool {
                     guard let im = UIImage(contentsOfFile: u.path), let cg = im.cgImage,
-                          let t = grayScaled(cg, long: 100000, tone: strength),
+                          let t = grayScaled(cg, long: 100000, tone: strength, thick: thick),
                           let d = UIImage(cgImage: t.0).jpegData(compressionQuality: CGFloat(q0 == 0 ? 70 : q0) / 100) else { return }
                     let b = origURL.appendingPathComponent(u.lastPathComponent)
                     if !fm.fileExists(atPath: b.path) { try? fm.copyItem(at: u, to: b) }
@@ -187,7 +203,7 @@ final class Store: ObservableObject {
             }
             DispatchQueue.main.async {
                 self.busy = false; self.pdf = nil; self.ver += 1
-                self.status = "\(urls.count) ページの濃さを調整しました"
+                self.status = "\(urls.count) ページの濃さ・太さを調整しました"
                 done()
             }
         }
@@ -552,11 +568,12 @@ struct ToneSheet: View {
     let s: Store
     @Environment(\.dismiss) var dismiss
     @State var v = 30.0
+    @State var th = 30.0
     @State var base: UIImage?
     @State var shown: UIImage?
 
     func refresh() {
-        guard let b = base?.cgImage, let t = grayScaled(b, long: 900, tone: Int(v)) else { return }
+        guard let b = base?.cgImage, let t = grayScaled(b, long: 900, tone: Int(v), thick: Int(th)) else { return }
         shown = UIImage(cgImage: t.0)
     }
 
@@ -567,11 +584,13 @@ struct ToneSheet: View {
                 Spacer()
                 Text("\(urls.count) ページに適用")
                 Spacer()
-                Button("適用") { s.tonePages(urls, strength: Int(v)) { dismiss() } }.bold()
+                Button("適用") { s.tonePages(urls, strength: Int(v), thick: Int(th)) { dismiss() } }.bold()
             }
             if let im = shown { Image(uiImage: im).resizable().scaledToFit() }
             Text("濃さ \(Int(v))(最初の選択ページで確認)").font(.footnote)
             Slider(value: $v, in: 0...100, step: 10)
+            Text("線の太さ \(Int(th))").font(.footnote)
+            Slider(value: $th, in: 0...100, step: 10)
         }
         .padding()
         .onAppear {
@@ -579,6 +598,7 @@ struct ToneSheet: View {
             refresh()
         }
         .onChange(of: v) { _ in refresh() }
+        .onChange(of: th) { _ in refresh() }
     }
 }
 
@@ -693,7 +713,7 @@ struct PreviewView: View {
                         Button("全選択") { sel = Set(files) }
                         Button(rangeMode ? "範囲:オン" : "範囲") { rangeMode.toggle() }
                         Spacer()
-                        Button("濃さ") { showTone = true }.disabled(sel.isEmpty)
+                        Button("濃さ・太さ") { showTone = true }.disabled(sel.isEmpty)
                         Button("移動") { moving = true }.disabled(sel.isEmpty)
                         Button("削除(\(sel.count))", role: .destructive) { confirmDel = true }.disabled(sel.isEmpty)
                     }
@@ -716,6 +736,7 @@ struct ContentView: View {
     @AppStorage("q") var q = 70
     @AppStorage("cut") var cut = 50.0
     @AppStorage("tone") var tone = 0
+    @AppStorage("thick") var thick = 0
     @State var showScanner = false
     @State var confirmClear = false
     @State var showPreview = false
@@ -740,6 +761,10 @@ struct ContentView: View {
                     Slider(value: Binding(get: { Double(tone) }, set: { tone = Int($0) }), in: 0...100, step: 10)
                 }
                 VStack(alignment: .leading) {
+                    Text("線の太さ \(thick)(0=そのまま)")
+                    Slider(value: Binding(get: { Double(thick) }, set: { thick = Int($0) }), in: 0...100, step: 10)
+                }
+                VStack(alignment: .leading) {
                     Text("分割位置 \(Int(cut))%")
                     Slider(value: $cut, in: 40...60, step: 1)
                 }
@@ -756,7 +781,7 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showScanner) {
             Scanner { scan in
                 showScanner = false
-                if let scan = scan { s.ingest(scan, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone) }
+                if let scan = scan { s.ingest(scan, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick) }
             }.ignoresSafeArea()
         }
         .sheet(isPresented: $showPreview) { PreviewView(s: s) }
