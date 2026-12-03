@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Vision
 import ImageIO
 import CoreImage
 
@@ -334,19 +335,65 @@ func captureOrientation() -> AVCaptureVideoOrientation {
     }
 }
 
-// 自前カメラ: 純正書類スキャナは画角が切り取られていて撮影範囲が狭いため、
-// 写真モードの画角いっぱいで撮れるようにしたもの。検出はせず、手動シャッターのみ。
-// 四隅の調整は既存のCropEditorで行う
-final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
-    @Published var count = 0
+// 検出した四隅で台形補正する(純正スキャナが自動でやっていた処理の代替)。
+// quad は正位置画像に対する正規化座標(左上原点、[左上, 右上, 右下, 左下])
+func perspectiveCorrected(_ im: UIImage, quad q: [CGPoint]) -> UIImage {
+    guard q.count == 4, let cg = im.cgImage, let f = CIFilter(name: "CIPerspectiveCorrection") else { return im }
+    let W = CGFloat(cg.width), H = CGFloat(cg.height)
+    func cv(_ p: CGPoint) -> CIVector { CIVector(x: p.x * W, y: H - p.y * H) }
+    f.setValue(CIImage(cgImage: cg), forKey: kCIInputImageKey)
+    f.setValue(cv(q[0]), forKey: "inputTopLeft")
+    f.setValue(cv(q[1]), forKey: "inputTopRight")
+    f.setValue(cv(q[2]), forKey: "inputBottomRight")
+    f.setValue(cv(q[3]), forKey: "inputBottomLeft")
+    guard let o = f.outputImage, o.extent.width >= 20, o.extent.height >= 20,
+          let out = CIContext().createCGImage(o, from: o.extent) else { return im }
+    return UIImage(cgImage: out)
+}
+
+// 自前カメラ: 純正書類スキャナ(VNDocumentCameraViewController)は画角が切り取られていて
+// 撮影範囲が狭いため、写真モードの画角いっぱいで撮れるようにしたもの。
+// 純正スキャナが持っていた機能は、ここで同等に用意する:
+// - ページの自動検出(枠表示) … Vision の書類検出をプレビュー映像に実行
+// - 自動シャッター … 検出が安定したら自動で撮影(入/切できる)
+// - 台形補正 … 撮影時に検出していた四隅で自動で補正(失敗時は全面のまま、後でCropEditorで直せる)
+// - 撮り直し … 撮影済み一覧から個別に確認・削除できる
+// - ライト … トーチの点灯/消灯
+final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
+    @Published var images: [UIImage] = []
     @Published var denied = false
     @Published var torchOn = false
+    @Published var autoShutter = true
+    @Published var quad: [CGPoint]?
     let session = AVCaptureSession()
     private let photoOutput = AVCapturePhotoOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
     private var device: AVCaptureDevice?
     private var configured = false
     private let queue = DispatchQueue(label: "camera")
-    var images: [UIImage] = []
+    // 以下は queue 上でのみ触る
+    private var latestQuad: [CGPoint]?
+    private var pendingQuad: [CGPoint]?
+    private var stableCount = 0
+    private var lastQuad: [CGPoint]?
+    private var autoSuspended = false
+    private var lastShot = Date.distantPast
+    private var lastDetect = Date.distantPast
+    private var previewOrientation: AVCaptureVideoOrientation = .portrait
+
+    var count: Int { images.count }
+
+    func noteOrientation(_ o: AVCaptureVideoOrientation) { previewOrientation = o }
+
+    private func visionOrientation() -> CGImagePropertyOrientation {
+        switch previewOrientation {
+        case .portrait: return .right
+        case .portraitUpsideDown: return .left
+        case .landscapeRight: return .up
+        case .landscapeLeft: return .down
+        @unknown default: return .right
+        }
+    }
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -379,6 +426,9 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
                     d.unlockForConfiguration()
                 }
                 if self.session.canAddOutput(self.photoOutput) { self.session.addOutput(self.photoOutput) }
+                self.videoOutput.alwaysDiscardsLateVideoFrames = true
+                self.videoOutput.setSampleBufferDelegate(self, queue: self.queue)
+                if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput) }
                 self.session.commitConfiguration()
             }
             if !self.session.isRunning { self.session.startRunning() }
@@ -394,8 +444,11 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
 
     func shoot() {
         let o = captureOrientation()
+        previewOrientation = o
         queue.async { [weak self] in
             guard let self = self, self.session.isRunning else { return }
+            self.pendingQuad = self.latestQuad
+            self.lastShot = Date()
             if let conn = self.photoOutput.connection(with: .video) { conn.videoOrientation = o }
             let settings = AVCapturePhotoSettings()
             settings.flashMode = .off
@@ -414,12 +467,69 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
         }
     }
 
+    func removeImage(at i: Int) {
+        if images.indices.contains(i) { images.remove(at: i) }
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        guard error == nil, let d = photo.fileDataRepresentation(), let im = UIImage(data: d) else { return }
-        let up = normalizedUp(im)
-        DispatchQueue.main.async {
-            self.images.append(up)
-            self.count = self.images.count
+        guard error == nil, let d = photo.fileDataRepresentation(), let raw = UIImage(data: d) else { return }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            var im = normalizedUp(raw)
+            if let q = self.pendingQuad { im = perspectiveCorrected(im, quad: q) }
+            self.pendingQuad = nil
+            DispatchQueue.main.async { self.images.append(im) }
+        }
+    }
+
+    // ページの自動検出(プレビュー映像に対して実行され、queue 上で呼ばれる)
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let now = Date()
+        if now.timeIntervalSince(lastDetect) < 0.2 { return }
+        lastDetect = now
+        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let req = VNDetectDocumentSegmentationRequest()
+        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: visionOrientation(), options: [:])
+        try? handler.perform([req])
+        var pts: [CGPoint]? = nil
+        if let obs = req.results?.first {
+            pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
+        }
+        latestQuad = pts
+        DispatchQueue.main.async { self.quad = pts }
+        handleAuto(pts)
+    }
+
+    private func quadArea(_ q: [CGPoint]) -> Double {
+        var a = 0.0
+        for i in 0..<4 {
+            let p = q[i], n = q[(i + 1) % 4]
+            a += Double(p.x * n.y - n.x * p.y)
+        }
+        return abs(a) / 2
+    }
+
+    private func quadMovement(_ a: [CGPoint], _ b: [CGPoint]) -> Double {
+        var m = 0.0
+        for i in 0..<4 { m = max(m, hypot(Double(a[i].x - b[i].x), Double(a[i].y - b[i].y))) }
+        return m
+    }
+
+    // 検出が大きく・安定していたら自動でシャッターを切る。
+    // 1回撮ったら、ページがいったん画面から消えるまで次は撮らない(同じページの二重撮り防止)
+    private func handleAuto(_ pts: [CGPoint]?) {
+        guard autoShutter else { return }
+        guard let pts = pts else {
+            autoSuspended = false; stableCount = 0; lastQuad = nil
+            return
+        }
+        if quadArea(pts) < 0.35 { stableCount = 0; lastQuad = pts; return }
+        if let last = lastQuad, quadMovement(last, pts) < 0.015 { stableCount += 1 } else { stableCount = 0 }
+        lastQuad = pts
+        if stableCount >= 4 && !autoSuspended && Date().timeIntervalSince(lastShot) > 1.5 {
+            autoSuspended = true
+            stableCount = 0
+            DispatchQueue.main.async { self.shoot() }
         }
     }
 }
@@ -427,52 +537,82 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
 final class PreviewUIView: UIView {
     var previewLayer: AVCaptureVideoPreviewLayer?
     let guide = UIView()
+    let quadLayer = CAShapeLayer()
+    var quadPts: [CGPoint]?
+    var onOrientation: ((AVCaptureVideoOrientation) -> Void)?
     override init(frame: CGRect) {
         super.init(frame: frame)
         guide.layer.borderColor = UIColor.yellow.cgColor
         guide.layer.borderWidth = 2
         guide.backgroundColor = .clear
         guide.isUserInteractionEnabled = false
+        quadLayer.strokeColor = UIColor.yellow.cgColor
+        quadLayer.fillColor = UIColor.yellow.withAlphaComponent(0.15).cgColor
+        quadLayer.lineWidth = 2
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    func setQuad(_ pts: [CGPoint]?) {
+        quadPts = pts
+        setNeedsLayout()
+    }
     override func layoutSubviews() {
         super.layoutSubviews()
         guard let l = previewLayer else { return }
         l.frame = bounds
-        if let conn = l.connection { conn.videoOrientation = captureOrientation() }
+        let o = captureOrientation()
+        if let conn = l.connection { conn.videoOrientation = o }
+        onOrientation?(o)
         let r = l.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
         if r.width > 10 && r.height > 10 {
             guide.frame = r.insetBy(dx: r.width * 0.03, dy: r.height * 0.03)
+            guide.isHidden = (quadPts != nil)
+            quadLayer.frame = bounds
+            if let q = quadPts, q.count == 4 {
+                let path = UIBezierPath()
+                for (i, p) in q.enumerated() {
+                    let pt = CGPoint(x: r.origin.x + p.x * r.width, y: r.origin.y + p.y * r.height)
+                    if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+                }
+                path.close()
+                quadLayer.path = path.cgPath
+            } else {
+                quadLayer.path = nil
+            }
         }
     }
 }
 
 struct CameraPreview: UIViewRepresentable {
-    let session: AVCaptureSession
+    let model: CameraModel
     func makeUIView(context: Context) -> PreviewUIView {
         let v = PreviewUIView()
-        let l = AVCaptureVideoPreviewLayer(session: session)
+        let l = AVCaptureVideoPreviewLayer(session: model.session)
         l.videoGravity = .resizeAspect
         v.layer.addSublayer(l)
         v.previewLayer = l
+        v.layer.addSublayer(v.quadLayer)
         v.addSubview(v.guide)
+        v.onOrientation = { [weak model] o in model?.noteOrientation(o) }
         return v
     }
-    func updateUIView(_ v: PreviewUIView, context: Context) { v.setNeedsLayout() }
+    func updateUIView(_ v: PreviewUIView, context: Context) { v.setQuad(model.quad) }
 }
 
 struct Scanner: View {
     let done: ([UIImage]?) -> Void
     @StateObject var cam = CameraModel()
+    @State var review: Int?
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            CameraPreview(session: cam.session)
+            CameraPreview(model: cam)
             VStack {
                 HStack {
                     Button("キャンセル") { cam.stop(); done(nil) }
                     Spacer()
                     Text(cam.count > 0 ? "撮影済み \(cam.count) ページ" : "")
+                    Spacer()
+                    Button(cam.autoShutter ? "自動:入" : "自動:切") { cam.autoShutter.toggle() }
                     Spacer()
                     Button(cam.torchOn ? "ライト消灯" : "ライト点灯") { cam.toggleTorch() }
                 }
@@ -486,6 +626,21 @@ struct Scanner: View {
                         .padding()
                         .background(Color.black.opacity(0.6))
                     Spacer()
+                }
+                if !cam.images.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(cam.images.enumerated()), id: \.offset) { i, im in
+                                Button { review = i } label: {
+                                    Image(uiImage: im).resizable().scaledToFill()
+                                        .frame(width: 40, height: 52).clipped()
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                    }
+                    .frame(height: 60)
+                    .background(Color.black.opacity(0.5))
                 }
                 ZStack {
                     Button { cam.shoot() } label: {
@@ -505,12 +660,33 @@ struct Scanner: View {
                 .padding()
                 .background(Color.black.opacity(0.5))
             }
+            if let i = review, i < cam.images.count {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    Image(uiImage: cam.images[i]).resizable().scaledToFit()
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button("閉じる") { review = nil }
+                                .foregroundColor(.white)
+                                .padding()
+                        }
+                        Spacer()
+                        Button("このページを削除") { cam.removeImage(at: i); review = nil }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.red)
+                            .cornerRadius(8)
+                            .padding()
+                    }
+                }
+            }
         }
         .onAppear { cam.start() }
         .onDisappear { cam.stop() }
     }
 }
-
 func thumb(_ url: URL, max: Int) -> UIImage? {
     guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
     let opts: [CFString: Any] = [
