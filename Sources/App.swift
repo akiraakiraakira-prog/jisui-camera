@@ -354,7 +354,7 @@ func perspectiveCorrected(_ im: UIImage, quad q: [CGPoint]) -> UIImage {
 // 自前カメラ: 純正書類スキャナ(VNDocumentCameraViewController)は画角が切り取られていて
 // 撮影範囲が狭いため、写真モードの画角いっぱいで撮れるようにしたもの。
 // 純正スキャナが持っていた機能は、ここで同等に用意する:
-// - ページの自動検出(枠表示) … Vision の書類検出をプレビュー映像に実行
+// - ページの自動検出(枠表示) … Vision の書類検出をプレビュー映像に実行(取れなければ矩形検出で代替)
 // - 自動シャッター … 検出が安定したら自動で撮影(入/切できる)
 // - 台形補正 … 撮影時に検出していた四隅で自動で補正(失敗時は全面のまま、後でCropEditorで直せる)
 // - 撮り直し … 撮影済み一覧から個別に確認・削除できる
@@ -365,21 +365,35 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
     @Published var torchOn = false
     @Published var autoShutter = true
     @Published var quad: [CGPoint]?
+    @Published var detectStatus = "カメラ準備中…"
     let session = AVCaptureSession()
     private let photoOutput = AVCapturePhotoOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
     private var device: AVCaptureDevice?
     private var configured = false
     private let queue = DispatchQueue(label: "camera")
-    // 以下は queue 上でのみ触る
+    private let detectQueue = DispatchQueue(label: "camera.detect", qos: .userInitiated)
+    private let quadLock = NSLock()
     private var latestQuad: [CGPoint]?
+    // 以下は detectQueue 上でのみ触る
     private var pendingQuad: [CGPoint]?
     private var stableCount = 0
     private var lastQuad: [CGPoint]?
     private var autoSuspended = false
     private var lastShot = Date.distantPast
     private var lastDetect = Date.distantPast
+    private var sawFrame = false
+    private var segMiss = 0
     private var previewOrientation: AVCaptureVideoOrientation = .portrait
+    private let segRequest = VNDetectDocumentSegmentationRequest()
+    private let rectRequest: VNDetectRectanglesRequest = {
+        let r = VNDetectRectanglesRequest()
+        r.minimumSize = 0.15
+        r.minimumAspectRatio = 0.2
+        r.quadratureTolerance = 45
+        r.maximumObservations = 1
+        return r
+    }()
 
     var count: Int { images.count }
 
@@ -393,6 +407,23 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
         case .landscapeLeft: return .down
         @unknown default: return .right
         }
+    }
+
+    private func setQuad(_ q: [CGPoint]?) {
+        quadLock.lock()
+        latestQuad = q
+        quadLock.unlock()
+        DispatchQueue.main.async {
+            self.quad = q
+            let st = (q == nil) ? "ページを探しています…" : "ページを検出しました"
+            if self.detectStatus != st { self.detectStatus = st }
+        }
+    }
+
+    private func quadSnapshot() -> [CGPoint]? {
+        quadLock.lock()
+        defer { quadLock.unlock() }
+        return latestQuad
     }
 
     func start() {
@@ -427,7 +458,7 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
                 }
                 if self.session.canAddOutput(self.photoOutput) { self.session.addOutput(self.photoOutput) }
                 self.videoOutput.alwaysDiscardsLateVideoFrames = true
-                self.videoOutput.setSampleBufferDelegate(self, queue: self.queue)
+                self.videoOutput.setSampleBufferDelegate(self, queue: self.detectQueue)
                 if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput) }
                 self.session.commitConfiguration()
             }
@@ -445,10 +476,11 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
     func shoot() {
         let o = captureOrientation()
         previewOrientation = o
+        let q = quadSnapshot()
         queue.async { [weak self] in
             guard let self = self, self.session.isRunning else { return }
-            self.pendingQuad = self.latestQuad
-            self.lastShot = Date()
+            self.detectQueue.async { self.pendingQuad = q }
+            self.detectQueue.async { self.lastShot = Date() }
             if let conn = self.photoOutput.connection(with: .video) { conn.videoOrientation = o }
             let settings = AVCapturePhotoSettings()
             settings.flashMode = .off
@@ -473,7 +505,7 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         guard error == nil, let d = photo.fileDataRepresentation(), let raw = UIImage(data: d) else { return }
-        queue.async { [weak self] in
+        detectQueue.async { [weak self] in
             guard let self = self else { return }
             var im = normalizedUp(raw)
             if let q = self.pendingQuad { im = perspectiveCorrected(im, quad: q) }
@@ -482,21 +514,40 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
         }
     }
 
-    // ページの自動検出(プレビュー映像に対して実行され、queue 上で呼ばれる)
+    // ページの自動検出(プレビュー映像に対して実行され、detectQueue 上で呼ばれる)。
+    // 映像を小さくしてから検出する(速さと安定のため)
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if !sawFrame {
+            sawFrame = true
+            DispatchQueue.main.async { if self.detectStatus == "カメラ準備中…" { self.detectStatus = "ページを探しています…" } }
+        }
         let now = Date()
         if now.timeIntervalSince(lastDetect) < 0.2 { return }
         lastDetect = now
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let req = VNDetectDocumentSegmentationRequest()
-        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: visionOrientation(), options: [:])
-        try? handler.perform([req])
+        let ci = CIImage(cvPixelBuffer: pb)
+        let maxDim = max(ci.extent.width, ci.extent.height)
+        let scale = maxDim > 720 ? 720 / maxDim : 1
+        let img = (scale < 1) ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+        let o = visionOrientation()
         var pts: [CGPoint]? = nil
-        if let obs = req.results?.first {
+        let segHandler = VNImageRequestHandler(ciImage: img, orientation: o, options: [:])
+        try? segHandler.perform([segRequest])
+        if let obs = segRequest.results?.first {
             pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
+            segMiss = 0
+        } else {
+            segMiss += 1
+            if segMiss >= 2 {
+                // 書類検出で取れない場合は矩形検出でも試す
+                let rectHandler = VNImageRequestHandler(ciImage: img, orientation: o, options: [:])
+                try? rectHandler.perform([rectRequest])
+                if let obs = rectRequest.results?.first {
+                    pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
+                }
+            }
         }
-        latestQuad = pts
-        DispatchQueue.main.async { self.quad = pts }
+        setQuad(pts)
         handleAuto(pts)
     }
 
@@ -523,10 +574,10 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
             autoSuspended = false; stableCount = 0; lastQuad = nil
             return
         }
-        if quadArea(pts) < 0.35 { stableCount = 0; lastQuad = pts; return }
-        if let last = lastQuad, quadMovement(last, pts) < 0.015 { stableCount += 1 } else { stableCount = 0 }
+        if quadArea(pts) < 0.25 { stableCount = 0; lastQuad = pts; return }
+        if let last = lastQuad, quadMovement(last, pts) < 0.02 { stableCount += 1 } else { stableCount = 0 }
         lastQuad = pts
-        if stableCount >= 4 && !autoSuspended && Date().timeIntervalSince(lastShot) > 1.5 {
+        if stableCount >= 3 && !autoSuspended && Date().timeIntervalSince(lastShot) > 1.5 {
             autoSuspended = true
             stableCount = 0
             DispatchQueue.main.async { self.shoot() }
@@ -619,6 +670,13 @@ struct Scanner: View {
                 .padding()
                 .background(Color.black.opacity(0.5))
                 .foregroundColor(.white)
+                Text(cam.detectStatus)
+                    .font(.footnote)
+                    .foregroundColor(.yellow)
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 10)
+                    .background(Color.black.opacity(0.5))
+                    .cornerRadius(6)
                 Spacer()
                 if cam.denied {
                     Text("カメラの許可が必要です。設定アプリでこのアプリのカメラを許可してください")
