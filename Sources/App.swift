@@ -1,5 +1,5 @@
 import SwiftUI
-import VisionKit
+import AVFoundation
 import ImageIO
 import CoreImage
 
@@ -108,7 +108,8 @@ func localNormalize(_ b: UnsafeMutablePointer<UInt8>, _ w: Int, _ h: Int) {
             let c0 = hi2[y0 * gw + x0] * (1 - fx) + hi2[y0 * gw + x1] * fx
             let c1 = hi2[y1 * gw + x0] * (1 - fx) + hi2[y1 * gw + x1] * fx
             let HI = c0 * (1 - fy) + c1 * fy
-            let LO = min(a0 * (1 - fy) + a1 * fy, HI - 110)
+            // 下限の幅は240: 110だと平坦な余白でノイズが最大約2.3倍に増幅され、ザラつくため
+            let LO = min(a0 * (1 - fy) + a1 * fy, HI - 240)
             let xv = min(1, max(0, (Float(b[y * w + x]) - LO) / max(HI - LO, 1)))
             b[y * w + x] = gam[Int(xv * 255)]
         }
@@ -208,16 +209,16 @@ final class Store: ObservableObject {
     var lastAdded = 0
     var recent: [Double] = []
 
-    func ingest(_ scan: VNDocumentCameraScan, spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int, thick: Int, local: Bool) {
+    func ingest(images: [UIImage], spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int, thick: Int, local: Bool) {
         busy = true; status = "処理中…"; pdf = nil
         let base = median(recent)
         var next = (pageFiles().last.flatMap { Int($0.deletingPathExtension().lastPathComponent) } ?? 0) + 1
         DispatchQueue.global(qos: .userInitiated).async {
             var added = 0, low = false
             var scores: [Double] = []
-            for i in 0..<scan.pageCount {
+            for src in images {
                 autoreleasepool {
-                    guard let cg = scan.imageOfPage(at: i).cgImage else { return }
+                    guard let cg = src.cgImage else { return }
                     var parts = [cg]
                     if spread {
                         let cx = Int(Double(cg.width) * cut / 100)
@@ -317,21 +318,196 @@ final class Store: ObservableObject {
     }
 }
 
-struct Scanner: UIViewControllerRepresentable {
-    let done: (VNDocumentCameraScan?) -> Void
-    func makeCoordinator() -> Coord { Coord(done) }
-    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
-        let v = VNDocumentCameraViewController()
-        v.delegate = context.coordinator
+// 撮影した写真の向きを正位置に直す(カメラ画像は横向き+回転情報なので、そのままでは横倒しになる)
+func normalizedUp(_ im: UIImage) -> UIImage {
+    if im.imageOrientation == .up { return im }
+    let r = UIGraphicsImageRenderer(size: im.size)
+    return r.image { _ in im.draw(in: CGRect(origin: .zero, size: im.size)) }
+}
+
+func captureOrientation() -> AVCaptureVideoOrientation {
+    switch UIDevice.current.orientation {
+    case .landscapeLeft: return .landscapeRight
+    case .landscapeRight: return .landscapeLeft
+    case .portraitUpsideDown: return .portraitUpsideDown
+    default: return .portrait
+    }
+}
+
+// 自前カメラ: 純正書類スキャナは画角が切り取られていて撮影範囲が狭いため、
+// 写真モードの画角いっぱいで撮れるようにしたもの。検出はせず、手動シャッターのみ。
+// 四隅の調整は既存のCropEditorで行う
+final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
+    @Published var count = 0
+    @Published var denied = false
+    @Published var torchOn = false
+    let session = AVCaptureSession()
+    private let photoOutput = AVCapturePhotoOutput()
+    private var device: AVCaptureDevice?
+    private var configured = false
+    private let queue = DispatchQueue(label: "camera")
+    var images: [UIImage] = []
+
+    func start() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configure()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] ok in
+                if ok { self?.configure() } else { DispatchQueue.main.async { self?.denied = true } }
+            }
+        default:
+            denied = true
+        }
+    }
+
+    private func configure() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if !self.configured {
+                self.configured = true
+                self.session.beginConfiguration()
+                self.session.sessionPreset = .photo
+                if let d = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+                   let input = try? AVCaptureDeviceInput(device: d),
+                   self.session.canAddInput(input) {
+                    self.session.addInput(input)
+                    self.device = d
+                    try? d.lockForConfiguration()
+                    if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+                    if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+                    d.unlockForConfiguration()
+                }
+                if self.session.canAddOutput(self.photoOutput) { self.session.addOutput(self.photoOutput) }
+                self.session.commitConfiguration()
+            }
+            if !self.session.isRunning { self.session.startRunning() }
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if self.session.isRunning { self.session.stopRunning() }
+        }
+    }
+
+    func shoot() {
+        let o = captureOrientation()
+        queue.async { [weak self] in
+            guard let self = self, self.session.isRunning else { return }
+            if let conn = self.photoOutput.connection(with: .video) { conn.videoOrientation = o }
+            let settings = AVCapturePhotoSettings()
+            settings.flashMode = .off
+            self.photoOutput.capturePhoto(with: settings, delegate: self)
+        }
+    }
+
+    func toggleTorch() {
+        queue.async { [weak self] in
+            guard let self = self, let d = self.device, d.hasTorch else { return }
+            try? d.lockForConfiguration()
+            d.torchMode = (d.torchMode == .on) ? .off : .on
+            let on = (d.torchMode == .on)
+            d.unlockForConfiguration()
+            DispatchQueue.main.async { self.torchOn = on }
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        guard error == nil, let d = photo.fileDataRepresentation(), let im = UIImage(data: d) else { return }
+        let up = normalizedUp(im)
+        DispatchQueue.main.async {
+            self.images.append(up)
+            self.count = self.images.count
+        }
+    }
+}
+
+final class PreviewUIView: UIView {
+    var previewLayer: AVCaptureVideoPreviewLayer?
+    let guide = UIView()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        guide.layer.borderColor = UIColor.yellow.cgColor
+        guide.layer.borderWidth = 2
+        guide.backgroundColor = .clear
+        guide.isUserInteractionEnabled = false
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let l = previewLayer else { return }
+        l.frame = bounds
+        if let conn = l.connection { conn.videoOrientation = captureOrientation() }
+        let r = l.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+        if r.width > 10 && r.height > 10 {
+            guide.frame = r.insetBy(dx: r.width * 0.03, dy: r.height * 0.03)
+        }
+    }
+}
+
+struct CameraPreview: UIViewRepresentable {
+    let session: AVCaptureSession
+    func makeUIView(context: Context) -> PreviewUIView {
+        let v = PreviewUIView()
+        let l = AVCaptureVideoPreviewLayer(session: session)
+        l.videoGravity = .resizeAspect
+        v.layer.addSublayer(l)
+        v.previewLayer = l
+        v.addSubview(v.guide)
         return v
     }
-    func updateUIViewController(_ vc: VNDocumentCameraViewController, context: Context) {}
-    final class Coord: NSObject, VNDocumentCameraViewControllerDelegate {
-        let done: (VNDocumentCameraScan?) -> Void
-        init(_ d: @escaping (VNDocumentCameraScan?) -> Void) { done = d }
-        func documentCameraViewController(_ c: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) { done(scan) }
-        func documentCameraViewControllerDidCancel(_ c: VNDocumentCameraViewController) { done(nil) }
-        func documentCameraViewController(_ c: VNDocumentCameraViewController, didFailWithError error: Error) { done(nil) }
+    func updateUIView(_ v: PreviewUIView, context: Context) { v.setNeedsLayout() }
+}
+
+struct Scanner: View {
+    let done: ([UIImage]?) -> Void
+    @StateObject var cam = CameraModel()
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            CameraPreview(session: cam.session)
+            VStack {
+                HStack {
+                    Button("キャンセル") { cam.stop(); done(nil) }
+                    Spacer()
+                    Text(cam.count > 0 ? "撮影済み \(cam.count) ページ" : "")
+                    Spacer()
+                    Button(cam.torchOn ? "ライト消灯" : "ライト点灯") { cam.toggleTorch() }
+                }
+                .padding()
+                .background(Color.black.opacity(0.5))
+                .foregroundColor(.white)
+                Spacer()
+                if cam.denied {
+                    Text("カメラの許可が必要です。設定アプリでこのアプリのカメラを許可してください")
+                        .foregroundColor(.white)
+                        .padding()
+                        .background(Color.black.opacity(0.6))
+                    Spacer()
+                }
+                ZStack {
+                    Button { cam.shoot() } label: {
+                        Circle().fill(Color.white).frame(width: 72, height: 72)
+                            .overlay(Circle().stroke(Color.gray, lineWidth: 3).frame(width: 62, height: 62))
+                    }
+                    HStack {
+                        Spacer()
+                        Button("完了") { cam.stop(); done(cam.count > 0 ? cam.images : nil) }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.blue)
+                            .cornerRadius(8)
+                    }
+                }
+                .padding()
+                .background(Color.black.opacity(0.5))
+            }
+        }
+        .onAppear { cam.start() }
+        .onDisappear { cam.stop() }
     }
 }
 
@@ -847,9 +1023,9 @@ struct ContentView: View {
             }
         }
         .fullScreenCover(isPresented: $showScanner) {
-            Scanner { scan in
+            Scanner { images in
                 showScanner = false
-                if let scan = scan { s.ingest(scan, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick, local: local) }
+                if let images = images { s.ingest(images: images, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick, local: local) }
             }.ignoresSafeArea()
         }
         .sheet(isPresented: $showPreview) { PreviewView(s: s) }
