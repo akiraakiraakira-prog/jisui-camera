@@ -364,6 +364,7 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
     @Published var denied = false
     @Published var torchOn = false
     @Published var autoShutter = true
+    @Published var flashMode = 0   // 0=自動 1=オン 2=オフ(純正スキャナのフラッシュ切替と同じ)
     @Published var quad: [CGPoint]?
     @Published var detectStatus = "カメラ準備中…"
     let session = AVCaptureSession()
@@ -384,6 +385,8 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
     private var lastDetect = Date.distantPast
     private var sawFrame = false
     private var segMiss = 0
+    private var frameCount = 0
+    private var lastErrText = ""
     private var previewOrientation: AVCaptureVideoOrientation = .portrait
     private let segRequest = VNDetectDocumentSegmentationRequest()
     private let rectRequest: VNDetectRectanglesRequest = {
@@ -413,11 +416,11 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
         quadLock.lock()
         latestQuad = q
         quadLock.unlock()
-        DispatchQueue.main.async {
-            self.quad = q
-            let st = (q == nil) ? "ページを探しています…" : "ページを検出しました"
-            if self.detectStatus != st { self.detectStatus = st }
-        }
+        DispatchQueue.main.async { self.quad = q }
+    }
+
+    private func setStatus(_ st: String) {
+        DispatchQueue.main.async { if self.detectStatus != st { self.detectStatus = st } }
     }
 
     private func quadSnapshot() -> [CGPoint]? {
@@ -458,6 +461,7 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
                 }
                 if self.session.canAddOutput(self.photoOutput) { self.session.addOutput(self.photoOutput) }
                 self.videoOutput.alwaysDiscardsLateVideoFrames = true
+                self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                 self.videoOutput.setSampleBufferDelegate(self, queue: self.detectQueue)
                 if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput) }
                 self.session.commitConfiguration()
@@ -483,17 +487,22 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
             self.detectQueue.async { self.lastShot = Date() }
             if let conn = self.photoOutput.connection(with: .video) { conn.videoOrientation = o }
             let settings = AVCapturePhotoSettings()
-            settings.flashMode = .off
+            settings.flashMode = (self.flashMode == 0) ? .auto : (self.flashMode == 1 ? .on : .off)
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
 
-    func toggleTorch() {
+    // フラッシュ切替: 自動→オン→オフ。オンの間はライトも点けておく(純正スキャナと同じ挙動)
+    func cycleFlash() {
+        flashMode = (flashMode + 1) % 3
+        setTorch(flashMode == 1)
+    }
+
+    private func setTorch(_ on: Bool) {
         queue.async { [weak self] in
             guard let self = self, let d = self.device, d.hasTorch else { return }
             try? d.lockForConfiguration()
-            d.torchMode = (d.torchMode == .on) ? .off : .on
-            let on = (d.torchMode == .on)
+            d.torchMode = on ? .on : .off
             d.unlockForConfiguration()
             DispatchQueue.main.async { self.torchOn = on }
         }
@@ -515,37 +524,57 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
     }
 
     // ページの自動検出(プレビュー映像に対して実行され、detectQueue 上で呼ばれる)。
-    // 映像を小さくしてから検出する(速さと安定のため)
+    // 映像の向きは CIImage 側で実際に回転させてから渡し、小さくして検出する。
+    // 検出でエラーが起きたら、その内容を画面に出す(原因切り分けのため)
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if !sawFrame {
-            sawFrame = true
-            DispatchQueue.main.async { if self.detectStatus == "カメラ準備中…" { self.detectStatus = "ページを探しています…" } }
-        }
+        frameCount += 1
+        if !sawFrame { sawFrame = true }
         let now = Date()
         if now.timeIntervalSince(lastDetect) < 0.2 { return }
         lastDetect = now
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let ci = CIImage(cvPixelBuffer: pb)
-        let maxDim = max(ci.extent.width, ci.extent.height)
-        let scale = maxDim > 720 ? 720 / maxDim : 1
-        let img = (scale < 1) ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
-        let o = visionOrientation()
+        var img = CIImage(cvPixelBuffer: pb).oriented(visionOrientation())
+        let maxDim = max(img.extent.width, img.extent.height)
+        if maxDim > 720 {
+            let s = 720 / maxDim
+            img = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        }
         var pts: [CGPoint]? = nil
-        let segHandler = VNImageRequestHandler(ciImage: img, orientation: o, options: [:])
-        try? segHandler.perform([segRequest])
-        if let obs = segRequest.results?.first {
-            pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
-            segMiss = 0
-        } else {
+        var errText = ""
+        do {
+            let h = VNImageRequestHandler(ciImage: img, options: [:])
+            try h.perform([segRequest])
+            if let obs = segRequest.results?.first {
+                pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
+                segMiss = 0
+            }
+        } catch {
+            errText = error.localizedDescription
+        }
+        if pts == nil && errText.isEmpty {
             segMiss += 1
             if segMiss >= 2 {
                 // 書類検出で取れない場合は矩形検出でも試す
-                let rectHandler = VNImageRequestHandler(ciImage: img, orientation: o, options: [:])
-                try? rectHandler.perform([rectRequest])
-                if let obs = rectRequest.results?.first {
-                    pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
+                do {
+                    let h = VNImageRequestHandler(ciImage: img, options: [:])
+                    try h.perform([rectRequest])
+                    if let obs = rectRequest.results?.first {
+                        pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
+                    }
+                } catch {
+                    errText = error.localizedDescription
                 }
             }
+        }
+        if !errText.isEmpty {
+            if errText != lastErrText {
+                lastErrText = errText
+                setStatus("検出エラー: " + String(errText.prefix(50)))
+            }
+        } else if let _ = pts {
+            setStatus("ページを検出しました")
+        } else {
+            setStatus("ページを探しています…（映像 \(frameCount)）")
         }
         setQuad(pts)
         handleAuto(pts)
@@ -665,7 +694,7 @@ struct Scanner: View {
                     Spacer()
                     Button(cam.autoShutter ? "自動:入" : "自動:切") { cam.autoShutter.toggle() }
                     Spacer()
-                    Button(cam.torchOn ? "ライト消灯" : "ライト点灯") { cam.toggleTorch() }
+                    Button(["フラッシュ:自動", "フラッシュ:オン", "フラッシュ:オフ"][cam.flashMode]) { cam.cycleFlash() }
                 }
                 .padding()
                 .background(Color.black.opacity(0.5))
