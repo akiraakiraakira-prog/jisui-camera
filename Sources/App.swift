@@ -1,5 +1,4 @@
 import SwiftUI
-import VisionKit
 import AVFoundation
 import Vision
 import ImageIO
@@ -211,11 +210,6 @@ final class Store: ObservableObject {
     var lastAdded = 0
     var recent: [Double] = []
 
-    // 純正スキャナからの取り込み(元のまま)
-    func ingest(_ scan: VNDocumentCameraScan, spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int, thick: Int, local: Bool) {
-        ingest(images: (0..<scan.pageCount).map { scan.imageOfPage(at: $0) }, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick, local: local)
-    }
-
     func ingest(images: [UIImage], spread: Bool, rtl: Bool, cut: Double, long: Int, q: Int, tone: Int, thick: Int, local: Bool) {
         busy = true; status = "処理中…"; pdf = nil
         let base = median(recent)
@@ -325,26 +319,6 @@ final class Store: ObservableObject {
     }
 }
 
-// 純正スキャナ(元のまま)。検出・自動シャッター・台形補正・補正・撮り直しは
-// すべてアップル純正のこの部品がやる。画角だけが自前カメラより狭い
-struct Scanner: UIViewControllerRepresentable {
-    let done: (VNDocumentCameraScan?) -> Void
-    func makeCoordinator() -> Coord { Coord(done) }
-    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
-        let v = VNDocumentCameraViewController()
-        v.delegate = context.coordinator
-        return v
-    }
-    func updateUIViewController(_ vc: VNDocumentCameraViewController, context: Context) {}
-    final class Coord: NSObject, VNDocumentCameraViewControllerDelegate {
-        let done: (VNDocumentCameraScan?) -> Void
-        init(_ d: @escaping (VNDocumentCameraScan?) -> Void) { done = d }
-        func documentCameraViewController(_ c: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) { done(scan) }
-        func documentCameraViewControllerDidCancel(_ c: VNDocumentCameraViewController) { done(nil) }
-        func documentCameraViewController(_ c: VNDocumentCameraViewController, didFailWithError error: Error) { done(nil) }
-    }
-}
-
 // 撮影した写真の向きを正位置に直す(カメラ画像は横向き+回転情報なので、そのままでは横倒しになる)
 func normalizedUp(_ im: UIImage) -> UIImage {
     if im.imageOrientation == .up { return im }
@@ -413,28 +387,17 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
     private var segMiss = 0
     private var frameCount = 0
     private var lastErrText = ""
-    private var previewOrientation: AVCaptureVideoOrientation = .portrait
-    private let segRequest = VNDetectDocumentSegmentationRequest()
-    private let rectRequest: VNDetectRectanglesRequest = {
-        let r = VNDetectRectanglesRequest()
-        r.minimumSize = 0.15
-        r.minimumAspectRatio = 0.2
-        r.quadratureTolerance = 45
-        r.maximumObservations = 1
-        return r
-    }()
-
     var count: Int { images.count }
 
-    func noteOrientation(_ o: AVCaptureVideoOrientation) { previewOrientation = o }
-
-    private func visionOrientation() -> CGImagePropertyOrientation {
-        switch previewOrientation {
-        case .portrait: return .right
-        case .portraitUpsideDown: return .left
-        case .landscapeRight: return .up
-        case .landscapeLeft: return .down
-        @unknown default: return .right
+    // 検出用映像の向きは、検出側でなくカメラの接続側で回転させて揃える
+    // (実績のある実装に倣った方式。映像バッファ自体が正位置で届くので、
+    //  検出には「上向きの画像」としてそのまま渡せる)
+    func noteOrientation(_ o: AVCaptureVideoOrientation) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if let conn = self.videoOutput.connection(with: .video), conn.isVideoOrientationSupported {
+                conn.videoOrientation = o
+            }
         }
     }
 
@@ -487,7 +450,7 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
                 }
                 if self.session.canAddOutput(self.photoOutput) { self.session.addOutput(self.photoOutput) }
                 self.videoOutput.alwaysDiscardsLateVideoFrames = true
-                self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
                 self.videoOutput.setSampleBufferDelegate(self, queue: self.detectQueue)
                 if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput) }
                 self.session.commitConfiguration()
@@ -505,7 +468,7 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
 
     func shoot() {
         let o = captureOrientation()
-        previewOrientation = o
+        noteOrientation(o)
         let q = quadSnapshot()
         queue.async { [weak self] in
             guard let self = self, self.session.isRunning else { return }
@@ -550,46 +513,43 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
     }
 
     // ページの自動検出(プレビュー映像に対して実行され、detectQueue 上で呼ばれる)。
-    // 映像の向きは CIImage 側で実際に回転させてから渡し、小さくして検出する。
+    // 映像バッファは接続側の回転で正位置になっているので、そのまま上向きとして渡す。
+    // 書類検出で取れなければ矩形検出に切り替える(実績のある実装に倣った二段構え)。
     // 検出でエラーが起きたら、その内容を画面に出す(原因切り分けのため)
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         frameCount += 1
         if !sawFrame { sawFrame = true }
         let now = Date()
-        if now.timeIntervalSince(lastDetect) < 0.2 { return }
+        if now.timeIntervalSince(lastDetect) < 0.15 { return }
         lastDetect = now
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        var img = CIImage(cvPixelBuffer: pb).oriented(visionOrientation())
-        let maxDim = max(img.extent.width, img.extent.height)
-        if maxDim > 720 {
-            let s = 720 / maxDim
-            img = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
-        }
+        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .up, options: [:])
         var pts: [CGPoint]? = nil
         var errText = ""
+        let seg = VNDetectDocumentSegmentationRequest()
         do {
-            let h = VNImageRequestHandler(ciImage: img, options: [:])
-            try h.perform([segRequest])
-            if let obs = segRequest.results?.first {
+            try handler.perform([seg])
+            if let obs = seg.results?.first {
                 pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
-                segMiss = 0
             }
         } catch {
             errText = error.localizedDescription
         }
         if pts == nil && errText.isEmpty {
-            segMiss += 1
-            if segMiss >= 2 {
-                // 書類検出で取れない場合は矩形検出でも試す
-                do {
-                    let h = VNImageRequestHandler(ciImage: img, options: [:])
-                    try h.perform([rectRequest])
-                    if let obs = rectRequest.results?.first {
-                        pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
-                    }
-                } catch {
-                    errText = error.localizedDescription
+            let rect = VNDetectRectanglesRequest()
+            rect.minimumAspectRatio = 0.15
+            rect.maximumAspectRatio = 1
+            rect.quadratureTolerance = 30
+            rect.minimumSize = 0.2
+            rect.minimumConfidence = 0.7
+            rect.maximumObservations = 1
+            do {
+                try handler.perform([rect])
+                if let obs = rect.results?.first {
+                    pts = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
                 }
+            } catch {
+                errText = error.localizedDescription
             }
         }
         if !errText.isEmpty {
@@ -597,7 +557,7 @@ final class CameraModel: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
                 lastErrText = errText
                 setStatus("検出エラー: " + String(errText.prefix(50)))
             }
-        } else if let _ = pts {
+        } else if pts != nil {
             setStatus("ページを検出しました")
         } else {
             setStatus("ページを探しています…（映像 \(frameCount)）")
@@ -704,7 +664,7 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ v: PreviewUIView, context: Context) { v.setQuad(model.quad) }
 }
 
-struct WideScanner: View {
+struct Scanner: View {
     let done: ([UIImage]?) -> Void
     @StateObject var cam = CameraModel()
     @State var review: Int?
@@ -1270,7 +1230,6 @@ struct ContentView: View {
     @AppStorage("thick") var thick = 0
     @AppStorage("local") var local = true
     @State var showScanner = false
-    @State var showWideScanner = false
     @State var confirmClear = false
     @State var showPreview = false
     @State var name = ""
@@ -1280,9 +1239,6 @@ struct ContentView: View {
             Section {
                 Button { showScanner = true } label: {
                     Text("撮影").font(.title.bold()).frame(maxWidth: .infinity).padding(.vertical, 18)
-                }.disabled(s.busy)
-                Button { showWideScanner = true } label: {
-                    Text("広角で撮影").frame(maxWidth: .infinity).padding(.vertical, 8)
                 }.disabled(s.busy)
                 Text("\(s.count) ページ")
                 if !s.status.isEmpty { Text(s.status) }
@@ -1316,14 +1272,8 @@ struct ContentView: View {
             }
         }
         .fullScreenCover(isPresented: $showScanner) {
-            Scanner { scan in
+            Scanner { images in
                 showScanner = false
-                if let scan = scan { s.ingest(scan, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick, local: local) }
-            }.ignoresSafeArea()
-        }
-        .fullScreenCover(isPresented: $showWideScanner) {
-            WideScanner { images in
-                showWideScanner = false
                 if let images = images { s.ingest(images: images, spread: spread, rtl: rtl, cut: cut, long: long, q: q, tone: tone, thick: thick, local: local) }
             }.ignoresSafeArea()
         }
